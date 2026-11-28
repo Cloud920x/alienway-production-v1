@@ -13,6 +13,10 @@ const authClient = createClient(projectUrl,publishableKey,{auth:{autoRefreshToke
 let expiryTimer;
 let mfaPending = null;
 let authEpoch = 0;
+let mfaOperationPromise = null;
+let mfaOperationEpoch = null;
+let ownerAal2GatePromise = null;
+let ownerAal2GateEpoch = null;
 let startupAttempt = 0;
 let authMutationQueue = Promise.resolve();
 function withAuthMutation(task) {
@@ -59,6 +63,13 @@ function clearMfaUi() {
 async function abortIfSignedOut(epoch) {
   if (epoch !== authEpoch) throw Error('This sign-in attempt is no longer active. Sign in again.');
 }
+function invalidateMfaOperations() {
+  // Old async work may still settle, but no later sign-in may join it.
+  mfaOperationPromise = null;
+  mfaOperationEpoch = null;
+  ownerAal2GatePromise = null;
+  ownerAal2GateEpoch = null;
+}
 function signedIn(active) {
   screen(active ? '' : 'login');
   el('desk').hidden = !active;
@@ -66,6 +77,7 @@ function signedIn(active) {
   el('login').hidden = active;
   if (!active) {
     authEpoch++;
+    invalidateMfaOperations();
     clearMfaUi();
     clearTimeout(expiryTimer);
     sessionStorage.removeItem(sessionKey);
@@ -255,20 +267,24 @@ async function refreshMfaStatus() {
   el('mfa-challenge-start').hidden = !factor || aal.currentLevel === 'aal2';
   return {aal,factor};
 }
-let mfaOperationPromise = null;
-function runMfaOperation(task) {
-  if(mfaOperationPromise) return mfaOperationPromise;
+function runMfaOperation(epoch, task) {
+  if(epoch !== authEpoch) return Promise.resolve(false);
+  if(mfaOperationPromise && mfaOperationEpoch === epoch) return mfaOperationPromise;
   const operation = Promise.resolve().then(task);
   let shared;
   shared = operation.finally(() => {
-    if(mfaOperationPromise === shared) mfaOperationPromise = null;
+    if(mfaOperationPromise === shared) {
+      mfaOperationPromise = null;
+      mfaOperationEpoch = null;
+    }
   });
   mfaOperationPromise = shared;
+  mfaOperationEpoch = epoch;
   return shared;
 }
-function beginMfaEnrollment() {
-  return runMfaOperation(async () => {
-    const epoch = authEpoch;
+function beginMfaEnrollment(requestedEpoch = authEpoch) {
+  const epoch = requestedEpoch;
+  return runMfaOperation(epoch, async () => {
     const {data:factors,error:listError} = await authClient.auth.mfa.listFactors();
     await abortIfSignedOut(epoch);
     if(listError) throw Error(listError.message || 'Could not check existing authenticator setup.');
@@ -301,9 +317,9 @@ function beginMfaEnrollment() {
     el('mfa-code-form').elements.code.focus();
   });
 }
-function beginMfaChallenge(factorId, kind = 'challenge') {
-  return runMfaOperation(async () => {
-    const epoch = authEpoch;
+function beginMfaChallenge(factorId, kind = 'challenge', requestedEpoch = authEpoch) {
+  const epoch = requestedEpoch;
+  return runMfaOperation(epoch, async () => {
     const challenge = await authClient.auth.mfa.challenge({factorId});
     await abortIfSignedOut(epoch);
     if(challenge.error || !challenge.data?.id) throw Error(challenge.error?.message || 'Could not start authenticator verification.');
@@ -320,46 +336,46 @@ function beginMfaChallenge(factorId, kind = 'challenge') {
     el('mfa-code-form').elements.code.focus();
   });
 }
-let ownerAal2GatePromise = null;
-async function requireOwnerAal2(requested = generation) {
-  const existingGate = ownerAal2GatePromise;
+async function requireOwnerAal2(requested = generation, requestedEpoch = authEpoch) {
+  if(requestedEpoch !== authEpoch || requested !== generation) return false;
+  const existingGate = ownerAal2GateEpoch === requestedEpoch ? ownerAal2GatePromise : null;
   if(existingGate) {
     const existing = await existingGate;
-    if(requested !== generation) return false;
+    if(requestedEpoch !== authEpoch || requested !== generation) return false;
     if(existing) return true;
     if(mfaPending && ['enroll','challenge'].includes(mfaPending.kind)) {
       if(view !== 'staff') {
         await navigate('staff',undefined,requested);
-        if(requested !== generation) return false;
+        if(requestedEpoch !== authEpoch || requested !== generation) return false;
       }
       message('Complete the authenticator code already shown to unlock Owner-only records.');
       return false;
     }
-    // Another waiter may already have started the replacement gate.
-    if(ownerAal2GatePromise && ownerAal2GatePromise !== existingGate) {
-      return requireOwnerAal2(requested);
+    // Another waiter may already have started the replacement gate for this sign-in.
+    if(ownerAal2GatePromise && ownerAal2GateEpoch === requestedEpoch && ownerAal2GatePromise !== existingGate) {
+      return requireOwnerAal2(requested,requestedEpoch);
     }
   }
   const task = (async() => {
     const {data:aal,error:aalError} = await authClient.auth.mfa.getAuthenticatorAssuranceLevel();
     if(aalError) throw Error(aalError.message || 'Could not verify your security level.');
-    if(requested !== generation) return false;
+    if(requestedEpoch !== authEpoch || requested !== generation) return false;
     if(aal.currentLevel === 'aal2') return true;
     const {data:factors,error:factorError} = await authClient.auth.mfa.listFactors();
     if(factorError) throw Error(factorError.message || 'Could not check your authenticator.');
-    if(requested !== generation) return false;
+    if(requestedEpoch !== authEpoch || requested !== generation) return false;
     const factor = verifiedTotp(factors);
     if(mfaPending && ['enroll','challenge'].includes(mfaPending.kind)) {
       if(view !== 'staff') {
         await navigate('staff',undefined,requested);
-        if(requested !== generation) return false;
+        if(requestedEpoch !== authEpoch || requested !== generation) return false;
       }
       message('Complete the authenticator code already shown to unlock Owner-only records.');
       return false;
     }
     if(view !== 'staff') {
       await navigate('staff',undefined,requested);
-      if(requested !== generation) return false;
+      if(requestedEpoch !== authEpoch || requested !== generation) return false;
     }
     // Manual setup may have completed while Staff navigation was loading.
     // Preserve its QR/challenge instead of starting a replacement operation.
@@ -368,21 +384,25 @@ async function requireOwnerAal2(requested = generation) {
       return false;
     }
     if(!factor) {
-      await beginMfaEnrollment();
-      if(requested !== generation) return false;
+      await beginMfaEnrollment(requestedEpoch);
+      if(requestedEpoch !== authEpoch || requested !== generation) return false;
       message('Set up your authenticator and enter its six-digit code to unlock Owner-only records.');
     } else {
-      await beginMfaChallenge(factor.id);
-      if(requested !== generation) return false;
+      await beginMfaChallenge(factor.id,'challenge',requestedEpoch);
+      if(requestedEpoch !== authEpoch || requested !== generation) return false;
       message('Enter your six-digit authenticator code to unlock Owner-only records.');
     }
     return false;
   })();
   ownerAal2GatePromise = task;
+  ownerAal2GateEpoch = requestedEpoch;
   try {
     return await task;
   } finally {
-    if(ownerAal2GatePromise === task) ownerAal2GatePromise = null;
+    if(ownerAal2GatePromise === task) {
+      ownerAal2GatePromise = null;
+      ownerAal2GateEpoch = null;
+    }
   }
 }
 async function ensureAal2ForInvite() {

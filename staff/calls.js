@@ -351,8 +351,9 @@ async function requireOwnerAal2(requested = generation, requestedEpoch = authEpo
       message('Complete the authenticator code already shown to unlock Owner-only records.');
       return false;
     }
-    // Another waiter may already have started the replacement gate for this sign-in.
-    if(ownerAal2GatePromise && ownerAal2GateEpoch === requestedEpoch && ownerAal2GatePromise !== existingGate) {
+    // The shared gate clears its own reference before resolving waiters.
+    // If another caller has already installed the next gate, rejoin it.
+    if(ownerAal2GatePromise && ownerAal2GateEpoch === requestedEpoch) {
       return requireOwnerAal2(requested,requestedEpoch);
     }
   }
@@ -400,16 +401,18 @@ async function requireOwnerAal2(requested = generation, requestedEpoch = authEpo
     }
     return false;
   })();
-  ownerAal2GatePromise = task;
-  ownerAal2GateEpoch = requestedEpoch;
-  try {
-    return await task;
-  } finally {
-    if(ownerAal2GatePromise === task) {
+  let sharedGate;
+  sharedGate = task.finally(() => {
+    // Clear before the shared promise resolves so every waiter observes the
+    // same clean state and only one can install a replacement gate.
+    if(ownerAal2GatePromise === sharedGate) {
       ownerAal2GatePromise = null;
       ownerAal2GateEpoch = null;
     }
-  }
+  });
+  ownerAal2GatePromise = sharedGate;
+  ownerAal2GateEpoch = requestedEpoch;
+  return sharedGate;
 }
 async function ensureAal2ForInvite() {
   return requireOwnerAal2();

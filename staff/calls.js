@@ -377,6 +377,12 @@ async function requireOwnerAal2(requested = generation, requestedEpoch = authEpo
       await navigate('staff',undefined,requested);
       if(requestedEpoch !== authEpoch || requested !== generation) return false;
     }
+    // Re-check after navigation: the Owner may have completed MFA while the
+    // Staff view was loading. Do not start a second enrollment on an AAL2 session.
+    const {data:currentAal,error:currentAalError} = await authClient.auth.mfa.getAuthenticatorAssuranceLevel();
+    if(currentAalError) throw Error(currentAalError.message || 'Could not verify your security level.');
+    if(requestedEpoch !== authEpoch || requested !== generation) return false;
+    if(currentAal.currentLevel === 'aal2') return true;
     // Manual setup may have completed while Staff navigation was loading.
     // Preserve its QR/challenge instead of starting a replacement operation.
     if(mfaPending && ['enroll','challenge'].includes(mfaPending.kind)) {
